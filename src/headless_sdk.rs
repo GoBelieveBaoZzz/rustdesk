@@ -22,6 +22,12 @@
 //! ]}
 //! {"id": 10, "cmd": "key_hold_bg_start", "key": "a", "initial_delay_ms": 500, "interval_ms": 33}
 //! {"id": 11, "cmd": "key_hold_bg_stop"}
+//! {"id": 12, "cmd": "key_sequence_bg_start", "keys_seq": [
+//!   {"action": "key_down", "key": "A", "delay_ms": 100},
+//!   {"action": "key_down", "key": "S", "delay_ms": 100},
+//!   {"action": "key_up", "key": "A", "delay_ms": 100}
+//! ]}
+//! {"id": 13, "cmd": "key_sequence_bg_stop"}
 //! {"id": 8, "cmd": "get_id"}
 //! {"id": 9, "cmd": "status"}
 //! ```
@@ -43,6 +49,7 @@
 //! {"event": "error", "msg": "failed to connect"}
 //! ```
 
+use std::collections::HashSet;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
@@ -428,11 +435,23 @@ struct BgKeyHold {
     task: tokio::task::JoinHandle<()>,
 }
 
+struct BgKeySequence {
+    cancel: Arc<AtomicBool>,
+    send_lock: Arc<Mutex<()>>,
+    down_keys: Arc<Mutex<HashSet<u32>>>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+enum BgKeyboard {
+    Hold(BgKeyHold),
+    Sequence(BgKeySequence),
+}
+
 struct AppState {
     session: Arc<RwLock<Option<Arc<Session<HeadlessHandler>>>>>,
     handler: HeadlessHandler,
     event_rx: Arc<Mutex<broadcast::Receiver<SdkEvent>>>,
-    bg_key_hold: Mutex<Option<BgKeyHold>>,
+    bg_keyboard: Mutex<Option<BgKeyboard>>,
 }
 
 impl AppState {
@@ -441,7 +460,7 @@ impl AppState {
             session: Arc::new(RwLock::new(None)),
             handler,
             event_rx: Arc::new(Mutex::new(event_rx)),
-            bg_key_hold: Mutex::new(None),
+            bg_keyboard: Mutex::new(None),
         }
     }
 
@@ -452,7 +471,7 @@ impl AppState {
 
 impl Drop for AppState {
     fn drop(&mut self) {
-        release_bg_key_hold(self);
+        release_bg_keyboard(self);
     }
 }
 
@@ -554,6 +573,8 @@ async fn handle_text_command(state: &AppState, text: &str) -> (String, Option<Ve
         "key_sequence" => (handle_key_sequence(state, &cmd).await, None),
         "key_hold_bg_start" => (handle_key_hold_bg_start(state, &cmd), None),
         "key_hold_bg_stop" => (handle_key_hold_bg_stop(state, &cmd), None),
+        "key_sequence_bg_start" => (handle_key_sequence_bg_start(state, &cmd), None),
+        "key_sequence_bg_stop" => (handle_key_sequence_bg_stop(state, &cmd), None),
         "get_id" => (handle_get_id(cmd.id), None),
         "set_id" => (handle_set_id(cmd.id, &cmd).await, None),
         "set_quality" => (handle_set_quality(state, &cmd), None),
@@ -667,7 +688,7 @@ async fn handle_connect(state: &AppState, cmd: &Command) -> String {
 }
 
 fn handle_disconnect(state: &AppState, id: u64) -> String {
-    release_bg_key_hold(state);
+    release_bg_keyboard(state);
     if let Some(session) = state.session.read().unwrap().as_ref() {
         let data = librustdesk::client::Data::Close;
         Interface::send(session.as_ref(), data);
@@ -835,7 +856,7 @@ async fn handle_keyboard(state: &AppState, cmd: &Command) -> String {
         "key_up" => session.input_key_map(sc, false),
         "key_click" => {
             session.input_key_map(sc, true);
-            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
             session.input_key_map(sc, false);
         }
         _ => return json_error(cmd.id, &format!("unknown keyboard action: {}", cmd.action)),
@@ -944,7 +965,7 @@ async fn handle_key_sequence(state: &AppState, cmd: &Command) -> String {
     };
     log::info!("handle_key_sequence: {} steps", cmd.keys_seq.len());
 
-    const CLICK_GAP: std::time::Duration = std::time::Duration::from_millis(50);
+    const CLICK_GAP: std::time::Duration = std::time::Duration::from_millis(100);
 
     for (i, item) in cmd.keys_seq.iter().enumerate() {
         let action = item["action"].as_str().unwrap_or("");
@@ -959,7 +980,7 @@ async fn handle_key_sequence(state: &AppState, cmd: &Command) -> String {
         }
 
         if action == "key_click" {
-            // key_click = key_down + 50ms gap + key_up
+            // key_click = key_down + 100ms gap + key_up
             let Some(sc) = name_to_scancode(key) else {
                 log::warn!("  key_sequence[{i}]: unknown key '{key}' for key_click");
                 continue;
@@ -1040,13 +1061,7 @@ fn connected_peer_platform(session: &Session<HeadlessHandler>) -> Option<String>
         .filter(|platform| !platform.is_empty())
 }
 
-/// Stop the background repeat and release the key. The repeat task sleeps
-/// outside `send_lock`, and checks `cancel` again while holding it, so a
-/// key_down cannot be sent after this key_up.
-fn release_bg_key_hold(state: &AppState) {
-    let Some(hold) = state.bg_key_hold.lock().unwrap().take() else {
-        return;
-    };
+fn finish_bg_key_hold(state: &AppState, hold: BgKeyHold) {
     hold.cancel.store(true, Ordering::SeqCst);
     if let Some(session) = state.get_session() {
         let _send = hold.send_lock.lock().unwrap();
@@ -1054,6 +1069,53 @@ fn release_bg_key_hold(state: &AppState) {
         session.input_key_map(hold.sc, false);
     }
     hold.task.abort();
+}
+
+fn finish_bg_key_sequence(state: &AppState, seq: BgKeySequence) {
+    seq.cancel.store(true, Ordering::SeqCst);
+    if let Some(session) = state.get_session() {
+        let _send = seq.send_lock.lock().unwrap();
+        let keys: Vec<u32> = seq.down_keys.lock().unwrap().drain().collect();
+        for sc in keys {
+            log::info!("key_sequence_bg release sc=0x{:04X}", sc);
+            session.input_key_map(sc, false);
+        }
+    }
+    seq.task.abort();
+}
+
+fn take_bg_keyboard(state: &AppState) -> Option<BgKeyboard> {
+    state.bg_keyboard.lock().unwrap().take()
+}
+
+fn take_bg_hold(state: &AppState) -> Option<BgKeyHold> {
+    let mut slot = state.bg_keyboard.lock().unwrap();
+    match slot.as_ref() {
+        Some(BgKeyboard::Hold(_)) => match slot.take() {
+            Some(BgKeyboard::Hold(hold)) => Some(hold),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn take_bg_sequence(state: &AppState) -> Option<BgKeySequence> {
+    let mut slot = state.bg_keyboard.lock().unwrap();
+    match slot.as_ref() {
+        Some(BgKeyboard::Sequence(_)) => match slot.take() {
+            Some(BgKeyboard::Sequence(seq)) => Some(seq),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn release_bg_keyboard(state: &AppState) {
+    match take_bg_keyboard(state) {
+        Some(BgKeyboard::Hold(hold)) => finish_bg_key_hold(state, hold),
+        Some(BgKeyboard::Sequence(seq)) => finish_bg_key_sequence(state, seq),
+        None => {}
+    }
 }
 
 fn handle_key_hold_bg_start(state: &AppState, cmd: &Command) -> String {
@@ -1070,7 +1132,7 @@ fn handle_key_hold_bg_start(state: &AppState, cmd: &Command) -> String {
         return json_error(cmd.id, "not connected");
     };
 
-    release_bg_key_hold(state);
+    release_bg_keyboard(state);
 
     let cancel = Arc::new(AtomicBool::new(false));
     let send_lock = Arc::new(Mutex::new(()));
@@ -1106,17 +1168,177 @@ fn handle_key_hold_bg_start(state: &AppState, cmd: &Command) -> String {
             tokio::time::sleep(std::time::Duration::from_millis(interval_ms)).await;
         }
     });
-    *state.bg_key_hold.lock().unwrap() = Some(BgKeyHold {
+    *state.bg_keyboard.lock().unwrap() = Some(BgKeyboard::Hold(BgKeyHold {
         sc,
         cancel,
         send_lock,
         task,
-    });
+    }));
     json_ok(cmd.id)
 }
 
 fn handle_key_hold_bg_stop(state: &AppState, cmd: &Command) -> String {
-    release_bg_key_hold(state);
+    if let Some(hold) = take_bg_hold(state) {
+        finish_bg_key_hold(state, hold);
+    }
+    json_ok(cmd.id)
+}
+
+fn bg_sequence_start_error(has_session: bool, peer_platform: Option<&str>) -> Option<String> {
+    if !has_session {
+        return Some("not connected".to_owned());
+    }
+    match peer_platform {
+        Some(platform) if platform == librustdesk::common::PLATFORM_WINDOWS => None,
+        Some(platform) => Some(format!(
+            "key sequence bg requires a Windows peer, peer platform is {platform}"
+        )),
+        None => Some("peer platform is not known yet".to_owned()),
+    }
+}
+
+fn seq_delay_ms(delay_ms: u64, down: bool) -> u64 {
+    if delay_ms > 0 {
+        delay_ms
+    } else if down {
+        40
+    } else {
+        30
+    }
+}
+
+async fn play_key_sequence_bg(
+    session: Arc<Session<HeadlessHandler>>,
+    keys_seq: Vec<serde_json::Value>,
+    cancel: Arc<AtomicBool>,
+    send_lock: Arc<Mutex<()>>,
+    down_keys: Arc<Mutex<HashSet<u32>>>,
+) {
+    const CLICK_GAP_MS: u64 = 100;
+
+    for (i, item) in keys_seq.iter().enumerate() {
+        if cancel.load(Ordering::SeqCst) {
+            break;
+        }
+
+        let action = item["action"].as_str().unwrap_or("");
+        let key = item["key"].as_str().unwrap_or("");
+        let delay_ms = item["delay_ms"].as_u64().unwrap_or(0);
+
+        if action == "wait" {
+            let ms = item["delay_ms"].as_u64().unwrap_or(100);
+            log::info!("  key_sequence_bg[{}]: wait {}ms", i, ms);
+            tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
+            continue;
+        }
+
+        if action == "key_click" {
+            let Some(sc) = name_to_scancode(key) else {
+                log::warn!("  key_sequence_bg[{}]: unknown key '{}' for key_click", i, key);
+                continue;
+            };
+            log::info!("  key_sequence_bg[{}]: key_click({}) sc=0x{:04X}", i, key, sc);
+            {
+                let _send = send_lock.lock().unwrap();
+                if cancel.load(Ordering::SeqCst) {
+                    break;
+                }
+                down_keys.lock().unwrap().insert(sc);
+                session.input_key_map(sc, true);
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(CLICK_GAP_MS)).await;
+            {
+                let _send = send_lock.lock().unwrap();
+                if !cancel.load(Ordering::SeqCst) {
+                    session.input_key_map(sc, false);
+                    down_keys.lock().unwrap().remove(&sc);
+                }
+            }
+            if cancel.load(Ordering::SeqCst) {
+                break;
+            }
+            let ms = if delay_ms > 0 { delay_ms } else { 50 };
+            tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
+            continue;
+        }
+
+        if key.is_empty() {
+            log::warn!("  key_sequence_bg[{}]: empty key for action '{}', skipping", i, action);
+            continue;
+        }
+
+        let Some(sc) = name_to_scancode(key) else {
+            log::warn!("  key_sequence_bg[{}]: unknown key '{}'", i, key);
+            continue;
+        };
+
+        let down = match action {
+            "key_down" => true,
+            "key_up" => false,
+            _ => {
+                log::warn!("  key_sequence_bg[{}]: unknown action '{}'", i, action);
+                continue;
+            }
+        };
+
+        log::info!(
+            "  key_sequence_bg[{}]: {}({}) sc=0x{:04X} delay={}ms",
+            i, action, key, sc, delay_ms
+        );
+        {
+            let _send = send_lock.lock().unwrap();
+            if cancel.load(Ordering::SeqCst) {
+                break;
+            }
+            session.input_key_map(sc, down);
+            let mut keys = down_keys.lock().unwrap();
+            if down {
+                keys.insert(sc);
+            } else {
+                keys.remove(&sc);
+            }
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(seq_delay_ms(delay_ms, down))).await;
+    }
+}
+
+fn handle_key_sequence_bg_start(state: &AppState, cmd: &Command) -> String {
+    let session = state.get_session();
+    let platform = session.as_ref().and_then(|session| connected_peer_platform(session));
+    if let Some(err) = bg_sequence_start_error(session.is_some(), platform.as_deref()) {
+        return json_error(cmd.id, &err);
+    }
+    let Some(session) = session else {
+        return json_error(cmd.id, "not connected");
+    };
+
+    release_bg_keyboard(state);
+
+    let cancel = Arc::new(AtomicBool::new(false));
+    let send_lock = Arc::new(Mutex::new(()));
+    let down_keys = Arc::new(Mutex::new(HashSet::new()));
+    let keys_seq = cmd.keys_seq.clone();
+    log::info!("key_sequence_bg_start: {} steps", keys_seq.len());
+
+    let cancel_task = cancel.clone();
+    let send_lock_task = send_lock.clone();
+    let down_keys_task = down_keys.clone();
+    let task = tokio::spawn(async move {
+        play_key_sequence_bg(session, keys_seq, cancel_task, send_lock_task, down_keys_task).await;
+    });
+    *state.bg_keyboard.lock().unwrap() = Some(BgKeyboard::Sequence(BgKeySequence {
+        cancel,
+        send_lock,
+        down_keys,
+        task,
+    }));
+    json_ok(cmd.id)
+}
+
+fn handle_key_sequence_bg_stop(state: &AppState, cmd: &Command) -> String {
+    if let Some(seq) = take_bg_sequence(state) {
+        finish_bg_key_sequence(state, seq);
+    }
     json_ok(cmd.id)
 }
 

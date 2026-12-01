@@ -136,22 +136,26 @@ Map 模式，直接发扫描码，避免修饰键冲突。
 |--------|------|----------|
 | key_down | 按下 | ✅ |
 | key_up | 释放 | ✅ |
-| key_click | 按下→50ms→释放 | ✅ |
+| key_click | 按下→100ms→释放 | ✅ |
 | wait | 等待 N ms | ❌ |
 
-`key_sequence` 在 `delay_ms` 睡眠期间占住管道，下一条命令（包括 `screenshot` 和 `key_up`）要等整段结束。长按用下面两条命令。
+`delay_ms`：这一步发出后再等这么久。不传或传 `0` 时：`key_down` 默认 40ms，`key_up` 默认 30ms，`key_click` 松开后再等 50ms，`wait` 默认 100ms。写不了真正的 0。
+
+`key_click` 的按住时长固定 **100ms**，没有 `hold_ms`。要自定义按住或叠键，用 `key_down` / `key_up`。同 tick 的 down/up 请排好序（建议先 down 后 up），中间不要用 `delay_ms: 0`，用 `1` 或更大。
+
+`key_sequence` 在 `delay_ms` 睡眠期间占住管道，下一条命令（包括 `screenshot` 和停止）要等整段结束。可中断的长按或叠键序列用下面的后台命令。
 
 ### key_hold_bg_start / key_hold_bg_stop — 后台长按
 
 只接受 **Windows 被控端**。控制端在 Windows、Linux、macOS 上都可以。被控端是 Linux / macOS、还没连上、或还没收到对端平台时，启动返回错误，不按下。`interval_ms` 为 0 也返回错误。
 
-启动命令先发一次 `key_down`，然后马上返回。重复按下在后台任务里：先等 `initial_delay_ms`，之后每 `interval_ms` 再发一次按下，中间不松开。返回之后可以发 `screenshot`，截图不用等这一次睡眠。
+启动命令先发一次 `key_down`，然后马上返回。重复按下在后台任务里：先等 `initial_delay_ms`，之后每 `interval_ms` 再发一次按下，中间不松开。返回之后可以发 `screenshot`。
 
-同一时间只有一个长按。再次 start 时，先松开上一个键并停掉旧任务，再按下新键。参数不合法时不会动当前这一次长按。
+与 `key_sequence_bg_*` **互斥**：同一时间只有一种后台键盘任务。再次 start（hold 或 sequence）时，先停掉旧任务并松开残留键，再开新的。参数不合法时不会动当前任务。
 
-停止命令取消后台任务并立刻 `key_up`，不用等当前这次睡眠。当前没有长按时也返回成功。
+`key_hold_bg_stop` 只停长按：取消任务并立刻 `key_up`，不用等当前这次睡眠。当前没有长按时也返回成功。
 
-`disconnect`、管道 stdin 结束、WebSocket 断开也会补一次 `key_up`。进程被直接杀掉时不会补，被控端约 360 秒后自行松开。
+`disconnect`、管道 stdin 结束、WebSocket 断开会松开所有后台残留键。进程被直接杀掉时不会补，被控端约 360 秒后自行松开。没有播完事件。
 
 ```json
 {"cmd": "key_hold_bg_start", "key": "a", "initial_delay_ms": 500, "interval_ms": 33}
@@ -164,6 +168,32 @@ Map 模式，直接发扫描码，避免修饰键冲突。
 ```
 
 不传 `id` 时响应里的 `id` 为 0。
+
+### key_sequence_bg_start / key_sequence_bg_stop — 后台按键序列
+
+`keys_seq` 语义与阻塞版 `key_sequence` 相同，支持叠键。只接受 **Windows 被控端**。启动立刻返回，后台按数组顺序播。返回后可以发 `screenshot`。
+
+与 `key_hold_bg_*` 互斥（见上）。`key_sequence_bg_stop` 打断播放，并对仍处于 down 的键补 `key_up`。当前没有在播序列时也返回成功。没有播完事件；需要的话由调用方按总时长等待。
+
+```json
+{
+  "cmd": "key_sequence_bg_start",
+  "keys_seq": [
+    {"action": "key_down", "key": "A", "delay_ms": 100},
+    {"action": "key_down", "key": "S", "delay_ms": 100},
+    {"action": "key_up", "key": "A", "delay_ms": 100},
+    {"action": "key_down", "key": "D", "delay_ms": 100},
+    {"action": "key_up", "key": "S", "delay_ms": 100},
+    {"action": "key_up", "key": "D", "delay_ms": 30}
+  ]
+}
+{"cmd": "key_sequence_bg_stop"}
+```
+
+```json
+{"id": 0, "ok": true}
+{"id": 0, "ok": false, "error": "key sequence bg requires a Windows peer, peer platform is Linux"}
+```
 
 ### 画质/帧率/分辨率
 
